@@ -12,7 +12,7 @@ clear; close all;
 
 thisDir = fileparts(mfilename('fullpath'));
 resDir  = fullfile(thisDir, '..', 'results');
-files = dir(fullfile(resDir, 'perf_N*_R*.csv'));
+files = dir(fullfile(resDir, '**', 'perf_N*_R*.csv'));   % results 및 하위 폴더(result-polar_flip_sim(T=?, W=?))를 모두 검색
 if isempty(files)
     error('perf csv를 찾을 수 없습니다: %s (먼저 src_c에서 ./polar_flip_sim 을 실행하세요)', resDir);
 end
@@ -34,24 +34,31 @@ for f = 1:numel(files)
     x = T.ebn0_db; fr = T.frames;
 
     % ---- 그림 1: FER / BER ----
-    figure('Name', files(f).name, 'Position', [100 100 1000 420]);
+    [~, tag] = fileparts(files(f).folder);   % 폴더 이름(T, W 값)을 그림 제목에 표시
+    figure('Name', [tag ' / ' files(f).name], 'Position', [100 100 1000 420]);
 
     subplot(1, 2, 1);
-    Y = {T.sc_fer, T.bch_fer, T.flip_fer, T.sfs_fer, T.sfl_fer, T.scl_fer};
+    Y = {T.sc_fer, getCol(T,'bch_fer'), T.flip_fer, getCol(T,'sfs_fer'), getCol(T,'sfl_fer'), T.scl_fer};
     for c = 1:6, plotCurve(x, Y{c}, fr, 1, mk{c}, col(c, :), nm{c}); end
     grid on; xlabel('E_b/N_0 (dB)'); ylabel('FER');
     title(sprintf('FER, N = %d, R = %s/%s, CRC-24', N, Rn, Rd));
     addBoundLegend();
 
     subplot(1, 2, 2);
-    Y = {T.sc_ber, T.bch_ber, T.flip_ber, T.sfs_ber, T.sfl_ber, T.scl_ber};
+    Y = {T.sc_ber, getCol(T,'bch_ber'), T.flip_ber, getCol(T,'sfs_ber'), getCol(T,'sfl_ber'), T.scl_ber};
     for c = 1:6, plotCurve(x, Y{c}, fr, Kmsg, mk{c}, col(c, :), nm{c}); end
     grid on; xlabel('E_b/N_0 (dB)'); ylabel('BER');
     title(sprintf('BER, N = %d, R = %s/%s, CRC-24', N, Rn, Rd));
     addBoundLegend();
 
-    saveas(gcf, fullfile(resDir, strrep(files(f).name, '.csv', '.png')));
+    sgtitle(tag, 'Interpreter', 'none');
+    saveas(gcf, fullfile(files(f).folder, strrep(files(f).name, '.csv', '.png')));
 
+    % 예전 버전 csv(진단 열이 없음)이면 그림 2는 건너뜀
+    if ~ismember('first_total', T.Properties.VariableNames)
+        warning('%s: 진단 열이 없는 예전 형식 csv입니다. 최신 polar_flip_sim으로 다시 실행하세요.', files(f).name);
+        continue;
+    end
     % ---- 그림 2: SC 오류의 모양, BCH 정정 효과 ----
     figure('Name', [files(f).name ' (diagnostic)'], 'Position', [120 120 1000 420]);
 
@@ -71,7 +78,14 @@ for f = 1:numel(files)
     title('First wrong bit lies in candidate set');
     legend({'start-index set (d_{min} graph)', sprintf('T=%d lowest |LLR|', T.T(1))}, 'Location', 'northwest');
 
-    saveas(gcf, fullfile(resDir, strrep(files(f).name, '.csv', '_diag.png')));
+    sgtitle(tag, 'Interpreter', 'none');
+    saveas(gcf, fullfile(files(f).folder, strrep(files(f).name, '.csv', '_diag.png')));
+end
+
+% csv에 없는 열은 -1(사용 안 함)로 채워 곡선을 그리지 않게 한다
+function v = getCol(T, name)
+    if ismember(name, T.Properties.VariableNames), v = T.(name);
+    else, v = -ones(height(T), 1); end
 end
 
 % 오류가 관측된 점은 실선으로 잇고, 0개인 점은 상한(3/전송 비트 수)을 v 마커로 표시

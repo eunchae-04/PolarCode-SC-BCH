@@ -18,7 +18,8 @@
  *       CRC는 선형이므로 "e를 뒤집고 CRC 재확인" = "CRC 신드롬(û) == CRC 신드롬(e)인 e를 찾기".
  *       그래서 패턴마다 24비트 신드롬을 미리 저장해 둔다 (이것이 메모리가 필요한 이유).
  *   - FER / BER은 메시지 비트(CRC 제외) 기준
- *   - 결과는 ../results/perf_N{N}_R{num}_{den}.csv (폴더가 없으면 현재 폴더)에 저장
+ *   - 결과는 ../results/result-polar_flip_sim(T=?, W=?)/perf_N{N}_R{num}_{den}.csv 에 저장
+ *     (T, W 값마다 폴더가 자동으로 만들어진다. 폴더를 못 만들면 현재 폴더에 저장)
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,9 +27,17 @@
 #include <math.h>
 #include <stdint.h>
 #include <time.h>
+#include <sys/stat.h>
 #ifdef _WIN32
 #include <windows.h>        /* 윈도우 콘솔에서 한글이 깨지지 않도록 UTF-8 출력 설정에 사용 */
+#include <direct.h>
+#define MKDIR(p) _mkdir(p)
+#else
+#define MKDIR(p) mkdir(p, 0755)
 #endif
+
+/* 폴더가 없으면 만든다 (이미 있으면 아무 일도 안 함) */
+static void make_dir(const char *path) { MKDIR(path); }
 
 #define MAXN   4096
 #define MAXLOG 12
@@ -884,15 +893,18 @@ static int run_sim(int num, int den, double e0, double e1, double es, long maxf,
         printf("SC+BCH: 사용 안 함\n");
     if (build_patterns(1)) { fprintf(stderr, "패턴 생성 오류\n"); return 2; }
 
-    char fname[128];
-    snprintf(fname, sizeof(fname), "../results/perf_N%d_R%d_%d.csv", N, num, den);
+    char dname[160], fname[256];
+    snprintf(dname, sizeof(dname), "../results/result-polar_flip_sim(T=%d, W=%d)", Tflip, extraW);
+    make_dir("../results");
+    make_dir(dname);
+    snprintf(fname, sizeof(fname), "%s/perf_N%d_R%d_%d.csv", dname, N, num, den);
     FILE *fp = fopen(fname, "w");
     if (!fp) { snprintf(fname, sizeof(fname), "perf_N%d_R%d_%d.csv", N, num, den); fp = fopen(fname, "w"); }
     if (!fp) { perror("fopen"); return 1; }
     fprintf(fp, "ebn0_db,frames,sc_fer,sc_ber,bch_fer,bch_ber,flip_fer,flip_ber,scl_fer,scl_ber,"
                 "sc_err,bch_err,flip_err,scl_err,sc_err_crc_detected,flip_fixed,flip_miscorrected,flip_nomatch,"
                 "wrong1,wrong2,wrong3_4,wrong5_8,wrong9p,bch_raw_err,"
-                "sfs_fer,sfs_ber,sfl_fer,sfl_ber,sfs_runs,sfl_runs,first_total,first_in_start,first_in_llr,T\n");
+                "sfs_fer,sfs_ber,sfl_fer,sfl_ber,sfs_runs,sfl_runs,first_total,first_in_start,first_in_llr,T,W\n");
 
     double Reff = (double)Kmsg / N;
     uint8_t *uinfo = (uint8_t *)malloc(K), *uh = (uint8_t *)malloc(K), *uh0 = (uint8_t *)malloc(K), *uh1 = (uint8_t *)malloc(K);
@@ -1010,12 +1022,12 @@ static int run_sim(int num, int den, double e0, double e1, double es, long maxf,
                first_tot, first_start, first_tot ? 100.0 * first_start / first_tot : 0.0,
                first_llr, first_tot ? 100.0 * first_llr / first_tot : 0.0);
         printf("       뒤집기: SC 오류 중 CRC 검출 %ld, 복구 %ld, 오정정 %ld, 매칭 패턴 없음 %ld\n", det, fixed, miscorr, nomatch);
-        fprintf(fp, "%.2f,%ld,%.6e,%.6e,%.6e,%.6e,%.6e,%.6e,%.6e,%.6e,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%.6e,%.6e,%.6e,%.6e,%.3f,%.3f,%ld,%ld,%ld,%d\n",
+        fprintf(fp, "%.2f,%ld,%.6e,%.6e,%.6e,%.6e,%.6e,%.6e,%.6e,%.6e,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%.6e,%.6e,%.6e,%.6e,%.3f,%.3f,%ld,%ld,%ld,%d,%d\n",
                 eb, frames, sc_err / fn, sc_bit / bn, bfer, bber, flip_err / fn, flip_bit / bn, scl_err / fn, scl_bit / bn,
                 sc_err, bch.on ? bch_err : -1L, flip_err, scl_err, det, fixed, miscorr, nomatch,
                 hw[0], hw[1], hw[2], hw[3], hw[4], bch.on ? bch_raw_err : -1L,
                 sfs_err / fn, sfs_bit / bn, sfl_err / fn, sfl_bit / bn, sfs_runs / fn, sfl_runs / fn,
-                first_tot, first_start, first_llr, Tflip);
+                first_tot, first_start, first_llr, Tflip, extraW);
         fflush(fp); fflush(stdout);
     }
     fclose(fp);
