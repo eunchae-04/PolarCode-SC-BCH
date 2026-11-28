@@ -329,6 +329,8 @@ static uint8_t sc_uhat[MAXN];
 static double  sc_Ldec[MAXN];
 static int     sc_fpos = -1;      /* >=0 이면 이 u 인덱스의 결정을 강제로 sc_fval 로 둔다 (SC-Flip용) */
 static uint8_t sc_fval = 0;
+static int     sc_fpos2 = -1;     /* 두 번째 강제 위치 (ω=2 SC-Flip용) */
+static uint8_t sc_fval2 = 0;
 
 static void sc_alloc(void)
 {
@@ -344,7 +346,7 @@ static void sc_rec(int m, int depth, const double *L, int base, uint8_t *xout)
 {
     if (m == 1) {
         double l = L[0];
-        uint8_t u = (base == sc_fpos) ? sc_fval : (frozen[base] ? 0 : (l < 0));
+        uint8_t u = (base == sc_fpos) ? sc_fval : (base == sc_fpos2) ? sc_fval2 : (frozen[base] ? 0 : (l < 0));
         sc_uhat[base] = u; sc_Ldec[base] = l; xout[0] = u;
         return;
     }
@@ -733,6 +735,7 @@ static int cmp_cand(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
+static int Tpair = 8;    /* ω=2 에서 쌍을 만들 후보 수 (|LLR| 하위 Tpair개 중 2개) */
 static int extraW = 0;   /* 시작 인덱스 집합을 popcount <= log2(d_min)+extraW 까지 넓힘 (0이면 교수님 그래프의 인덱스만) */
 static int in_start_set(int k) { return __builtin_popcount(infoIdx[k]) <= pat.dmin_log + extraW; }
 
@@ -769,6 +772,47 @@ static int scflip_decode(const double *llr, const uint8_t *uh0, const double *Ld
         if (crc_rem(tmp, K) == 0) { memcpy(out, tmp, K); sc_fpos = -1; return 1; }
     }
     sc_fpos = -1;
+    return -1;
+}
+
+/* ω=2 SC-Flip (2단계): 먼저 한 비트 뒤집기(ω=1, 후보 T개)를 시도하고, 그래도 CRC가 안 맞으면
+ * |LLR|이 가장 작은 Tp개 비트 중 "두 비트를 동시에" 뒤집는 조합을 (|LLR| 합이 작은 순서로) 시도한다.
+ * 쉬운 프레임은 1단계에서 끝나므로 평균 계산량은 크게 늘지 않는다. */
+#define MAXPAIR 2100
+static int pr_a[MAXPAIR], pr_b[MAXPAIR], pr_ord[MAXPAIR];
+static double pr_m[MAXPAIR];
+static int cmp_pair(const void *a, const void *b)
+{
+    double x = pr_m[*(const int *)a], y = pr_m[*(const int *)b];
+    return (x > y) - (x < y);
+}
+
+static int scflip2_decode(const double *llr, const uint8_t *uh0, const double *Ld0,
+                          int T, int Tp, uint8_t *out, int *runs)
+{
+    int rc = scflip_decode(llr, uh0, Ld0, 1, T, out, runs);
+    if (rc >= 0) return rc;
+    if (Tp > 64) Tp = 64;
+    int nc = build_cands(Ld0, 1, Tp);
+    int np = 0;
+    for (int i = 0; i < nc; i++)
+        for (int j = i + 1; j < nc; j++) {
+            pr_a[np] = cand_k[i]; pr_b[np] = cand_k[j];
+            pr_m[np] = cand_m[cand_k[i]] + cand_m[cand_k[j]];
+            pr_ord[np] = np; np++;
+        }
+    qsort(pr_ord, np, sizeof(int), cmp_pair);
+    static uint8_t tmp[MAXN];
+    for (int q = 0; q < np; q++) {
+        int ka = pr_a[pr_ord[q]], kb = pr_b[pr_ord[q]];
+        sc_fpos = infoIdx[ka]; sc_fval = uh0[ka] ^ 1;
+        sc_fpos2 = infoIdx[kb]; sc_fval2 = uh0[kb] ^ 1;
+        sc_decode(llr);
+        (*runs)++;
+        for (int k = 0; k < K; k++) tmp[k] = sc_uhat[infoIdx[k]];
+        if (crc_rem(tmp, K) == 0) { memcpy(out, tmp, K); sc_fpos = sc_fpos2 = -1; return 1; }
+    }
+    sc_fpos = sc_fpos2 = -1;
     return -1;
 }
 
@@ -811,7 +855,17 @@ static int self_check(void)
             if (sc_uhat[pos] != (ref[pos] ^ 1)) bad_f++;
             for (int j = 0; j < pos; j++) if (sc_uhat[j] != ref[j]) { bad_f++; break; }
         }
-        printf("[강제 결정 SC] %d회 중 이상 %d회\n", tr, bad_f);
+        for (int t = 0; t < tr; t++) {     /* 두 위치 동시 강제 */
+            for (int j = 0; j < N; j++) l2[j] = 3.0 * rng_gauss() + 0.5;
+            sc_decode(l2); memcpy(ref, sc_uhat, N);
+            int ka = rng_next() % K, kb = rng_next() % K;
+            if (ka == kb) continue;
+            sc_fpos = infoIdx[ka]; sc_fval = ref[infoIdx[ka]] ^ 1;
+            sc_fpos2 = infoIdx[kb]; sc_fval2 = ref[infoIdx[kb]] ^ 1;
+            sc_decode(l2); sc_fpos = sc_fpos2 = -1;
+            if (sc_uhat[infoIdx[ka]] != (ref[infoIdx[ka]] ^ 1) || sc_uhat[infoIdx[kb]] != (ref[infoIdx[kb]] ^ 1)) bad_f++;
+        }
+        printf("[강제 결정 SC] 단일/이중 강제 %d회씩 중 이상 %d회\n", tr, bad_f);
         bad += bad_f; free(l2); free(ref);
     }
 
@@ -894,7 +948,7 @@ static int run_sim(int num, int den, double e0, double e1, double es, long maxf,
     if (build_patterns(1)) { fprintf(stderr, "패턴 생성 오류\n"); return 2; }
 
     char dname[160], fname[256];
-    snprintf(dname, sizeof(dname), "../results/result-polar_flip_sim(T=%d, W=%d)", Tflip, extraW);
+    snprintf(dname, sizeof(dname), "../results/result-polar_flip_sim(T=%d, W=%d, P=%d)", Tflip, extraW, Tpair);
     make_dir("../results");
     make_dir(dname);
     snprintf(fname, sizeof(fname), "%s/perf_N%d_R%d_%d.csv", dname, N, num, den);
@@ -904,10 +958,11 @@ static int run_sim(int num, int den, double e0, double e1, double es, long maxf,
     fprintf(fp, "ebn0_db,frames,sc_fer,sc_ber,bch_fer,bch_ber,flip_fer,flip_ber,scl_fer,scl_ber,"
                 "sc_err,bch_err,flip_err,scl_err,sc_err_crc_detected,flip_fixed,flip_miscorrected,flip_nomatch,"
                 "wrong1,wrong2,wrong3_4,wrong5_8,wrong9p,bch_raw_err,"
-                "sfs_fer,sfs_ber,sfl_fer,sfl_ber,sfs_runs,sfl_runs,first_total,first_in_start,first_in_llr,T,W\n");
+                "sfs_fer,sfs_ber,sfl_fer,sfl_ber,sfs_runs,sfl_runs,first_total,first_in_start,first_in_llr,T,W,"
+                "sfw_fer,sfw_ber,sfw_runs,scl2_fer,scl2_ber,scl4_fer,scl4_ber,L,P\n");
 
     double Reff = (double)Kmsg / N;
-    uint8_t *uinfo = (uint8_t *)malloc(K), *uh = (uint8_t *)malloc(K), *uh0 = (uint8_t *)malloc(K), *uh1 = (uint8_t *)malloc(K);
+    uint8_t *uinfo = (uint8_t *)malloc(K), *uh = (uint8_t *)malloc(K), *uh0 = (uint8_t *)malloc(K), *uh1 = (uint8_t *)malloc(K), *uh2 = (uint8_t *)malloc(K);
     double *Ld0 = (double *)malloc(sizeof(double) * N);
     uint8_t *u = (uint8_t *)malloc(N), *x = (uint8_t *)malloc(N);
     double *llr = (double *)malloc(sizeof(double) * N);
@@ -923,6 +978,9 @@ static int run_sim(int num, int den, double e0, double e1, double es, long maxf,
         long det = 0, fixed = 0, miscorr = 0, nomatch = 0;
         long sfs_err = 0, sfs_bit = 0, sfl_err = 0, sfl_bit = 0, sfs_runs = 0, sfl_runs = 0;
         long first_tot = 0, first_start = 0, first_llr = 0;
+        long sfw_err = 0, sfw_bit = 0, sfw_runs = 0;
+        long scl2_err = 0, scl2_bit = 0, scl4_err = 0, scl4_bit = 0;
+        const int Lrun = Lmax;
         long hw[5] = {0, 0, 0, 0, 0};      /* SC가 틀린 프레임에서 틀린 정보 비트 수 분포: 1, 2, 3-4, 5-8, 9+ */
         while (frames < maxf &&
                (stop_on == 0 ? sc_err : stop_on == 1 ? flip_err : scl_err) < targ) {
@@ -971,6 +1029,9 @@ static int run_sim(int num, int den, double e0, double e1, double es, long maxf,
                 scflip_decode(llr, uh0, Ld0, 1, Tflip, uh1, &rn); sfl_runs += rn;
                 e = 0; for (int k = 0; k < Kmsg; k++) e += (uh1[k] != uinfo[k]);
                 sfl_bit += e; if (e) sfl_err++;
+                scflip2_decode(llr, uh0, Ld0, Tflip, Tpair, uh2, &rn); sfw_runs += rn;
+                e = 0; for (int k = 0; k < Kmsg; k++) e += (uh2[k] != uinfo[k]);
+                sfw_bit += e; if (e) sfw_err++;
             }
 
             /* --- SC + 패턴 뒤집기(신드롬 매칭) --- */
@@ -986,6 +1047,14 @@ static int run_sim(int num, int den, double e0, double e1, double es, long maxf,
             scl_decode(llr);
             int e_sl = 0; for (int k = 0; k < Kmsg; k++) e_sl += (scl_out[infoIdx[k]] != uinfo[k]);
             scl_bit += e_sl; if (e_sl) scl_err++;
+            /* 비교용: 더 작은 L의 SCL (L=2, 4). Lmax를 잠시 줄여서 실행 */
+            for (int Lx = 2; Lx <= 4; Lx *= 2) {
+                if (Lx >= Lrun) continue;
+                Lmax = Lx; scl_decode(llr); Lmax = Lrun;
+                int e_x = 0; for (int k = 0; k < Kmsg; k++) e_x += (scl_out[infoIdx[k]] != uinfo[k]);
+                if (Lx == 2) { scl2_bit += e_x; if (e_x) scl2_err++; }
+                else         { scl4_bit += e_x; if (e_x) scl4_err++; }
+            }
 
             /* --- SC + BCH (별도의 BCH 연접 polar 코드 B, 같은 메시지, 새 잡음) --- */
             if (bch.on) {
@@ -1018,20 +1087,26 @@ static int run_sim(int num, int den, double e0, double e1, double es, long maxf,
                    bch_raw_err, bch_err, bch_raw_err - bch_err);
         printf("       SC-Flip(시작 인덱스 %d개): FER %.2e, 평균 SC 실행 %.2f회 | SC-Flip(|LLR| 하위 T=%d): FER %.2e, 평균 %.2f회\n",
                pat.Nr, sfs_err / fn, sfs_runs / fn, Tflip, sfl_err / fn, sfl_runs / fn);
+        printf("       SC-Flip(ω=2, 1단계 T=%d + 2단계 쌍 Tp=%d): FER %.2e, 평균 SC 실행 %.2f회 | SCL L=2: %.2e, L=4: %.2e, L=%d: %.2e (계산량 약 L배)\n",
+               Tflip, Tpair, sfw_err / fn, sfw_runs / fn,
+               Lrun > 2 ? scl2_err / fn : -1.0, Lrun > 4 ? scl4_err / fn : -1.0, Lrun, scl_err / fn);
         printf("       SC의 첫 오류 비트 위치: 전체 %ld개 중 시작 인덱스 집합 %ld개(%.1f%%), |LLR| 하위 T 안 %ld개(%.1f%%)\n",
                first_tot, first_start, first_tot ? 100.0 * first_start / first_tot : 0.0,
                first_llr, first_tot ? 100.0 * first_llr / first_tot : 0.0);
         printf("       뒤집기: SC 오류 중 CRC 검출 %ld, 복구 %ld, 오정정 %ld, 매칭 패턴 없음 %ld\n", det, fixed, miscorr, nomatch);
-        fprintf(fp, "%.2f,%ld,%.6e,%.6e,%.6e,%.6e,%.6e,%.6e,%.6e,%.6e,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%.6e,%.6e,%.6e,%.6e,%.3f,%.3f,%ld,%ld,%ld,%d,%d\n",
+        fprintf(fp, "%.2f,%ld,%.6e,%.6e,%.6e,%.6e,%.6e,%.6e,%.6e,%.6e,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%.6e,%.6e,%.6e,%.6e,%.3f,%.3f,%ld,%ld,%ld,%d,%d,%.6e,%.6e,%.3f,%.6e,%.6e,%.6e,%.6e,%d,%d\n",
                 eb, frames, sc_err / fn, sc_bit / bn, bfer, bber, flip_err / fn, flip_bit / bn, scl_err / fn, scl_bit / bn,
                 sc_err, bch.on ? bch_err : -1L, flip_err, scl_err, det, fixed, miscorr, nomatch,
                 hw[0], hw[1], hw[2], hw[3], hw[4], bch.on ? bch_raw_err : -1L,
                 sfs_err / fn, sfs_bit / bn, sfl_err / fn, sfl_bit / bn, sfs_runs / fn, sfl_runs / fn,
-                first_tot, first_start, first_llr, Tflip, extraW);
+                first_tot, first_start, first_llr, Tflip, extraW,
+                sfw_err / fn, sfw_bit / bn, sfw_runs / fn,
+                Lrun > 2 ? scl2_err / fn : -1.0, Lrun > 2 ? scl2_bit / bn : -1.0,
+                Lrun > 4 ? scl4_err / fn : -1.0, Lrun > 4 ? scl4_bit / bn : -1.0, Lrun, Tpair);
         fflush(fp); fflush(stdout);
     }
     fclose(fp);
-    free(uinfo); free(uh); free(uh0); free(uh1); free(Ld0); free(u); free(x); free(llr); free(sB); free(sBh); free(plh);
+    free(uinfo); free(uh); free(uh0); free(uh1); free(uh2); free(Ld0); free(u); free(x); free(llr); free(sB); free(sBh); free(plh);
     printf("결과 저장: %s\n\n", fname);
     return 0;
 }
@@ -1041,12 +1116,13 @@ static void usage(const char *prog)
 {
     fprintf(stderr,
         "사용법:\n"
-        "  %s N num den [L] [EbN0_start] [EbN0_stop] [step] [max_frames] [target_err] [seed] [stop_on] [bch_m] [il] [T] [W]   (한 케이스)\n"
-        "  %s all [L] [EbN0_start] [EbN0_stop] [step] [max_frames] [target_err] [seed] [stop_on] [bch_m] [il] [T]         (N=256,512,1024,2048 x R=1/2,1/3 전부)\n"
+        "  %s N num den [L] [EbN0_start] [EbN0_stop] [step] [max_frames] [target_err] [seed] [stop_on] [bch_m] [il] [T] [W] [P]   (한 케이스)\n"
+        "  %s all [L] [EbN0_start] [EbN0_stop] [step] [max_frames] [target_err] [seed] [stop_on] [bch_m] [il] [T] [W] [P]   (N=256,512,1024,2048 x R=1/2,1/3 전부)\n"
         "  %s check N num den [L] ... [bch_m] [il]                                                                    (자체 검증)\n"
         "  %s bchtest N num den [bch_m] [il] [trials] [seed]            (BCH 오류 주입 실험: 오류 1개, 연속/임의 e개 복구율)\n"
         "  stop_on: scl(기본) | flip | sc  -- 이 디코더의 프레임 오류가 target_err개가 되면 그 SNR 종료\n"
         "  bch_m  : BCH(2^m-1, 2^m-1-m) t=1 외부 부호. 3~8, 0이면 SC+BCH 생략 (기본 0 = 생략, 4 = BCH(15,11))\n"
+        "  P      : ω=2 SC-Flip에서 두 비트를 고를 후보 수(|LLR| 하위 P개, 기본 8, 최대 64)\n"
         "  W      : 시작 인덱스 후보를 popcount <= log2(d_min)+W 인 정보 비트까지 넓힘 (기본 0)\n"
         "  T      : 일반 SC-Flip 후보 수(|LLR| 가장 작은 정보 비트 T개, 기본 10)\n"
         "  il     : 1이면 BCH 블록을 인터리브(기본), 0이면 블록을 차례로 이어 붙임\n",
@@ -1102,6 +1178,7 @@ int main(int argc, char **argv)
     int il    = (argc > argi + 9) ? atoi(argv[argi + 9]) : 1;
     int Tflip = (argc > argi + 10) ? atoi(argv[argi + 10]) : 10;
     extraW = (argc > argi + 11) ? atoi(argv[argi + 11]) : 0;
+    Tpair  = (argc > argi + 12) ? atoi(argv[argi + 12]) : 8;
     rng_s ^= seed * 0x9E3779B97F4A7C15ULL; for (int i = 0; i < 20; i++) rng_next();
 
     if (mode == 1) {
